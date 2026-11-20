@@ -335,7 +335,7 @@ SETUP_BOOTSTRAP_EXCLUDED_KEYS = {
 }
 
 # --- General Constants (Read from Environment Variables where applicable) ---
-APP_VERSION = "v3.7.1"
+APP_VERSION = "v3.7.3"
 MAX_DISTANCE = float(os.environ.get("MAX_DISTANCE", "0.5"))
 MAX_SONGS_PER_CLUSTER = int(os.environ.get("MAX_SONGS_PER_CLUSTER", "0"))
 MAX_SONGS_PER_ARTIST = int(os.getenv("MAX_SONGS_PER_ARTIST", "3")) # Max songs per artist in similarity results and clustering
@@ -1371,6 +1371,13 @@ RECORDING_SEARCH_TARGET_LEVEL_DB = float(os.environ.get("RECORDING_SEARCH_TARGET
 # process after the last recording search before they are unloaded to free RAM.
 RECORDING_SEARCH_WARMUP_DURATION = int(os.environ.get("RECORDING_SEARCH_WARMUP_DURATION", "300"))
 
+# --- Song demo ---
+# Seconds of each song the song player plays when Demo is ticked, around its chorus
+# or drop (also POST /api/demo's length when the request sends none). At least 5; a
+# song that is not longer plays whole. 30 s holds a chorus most often on songs with
+# hand-made section labels; 60 and 100 s gain little.
+SONG_DEMO_SECONDS = float(os.environ.get("SONG_DEMO_SECONDS", "30"))
+
 # Duration (in seconds) to keep the gte-multilingual-base lyrics-search model
 # loaded after last use. Auto-unloads after this idle period to free RAM.
 LYRICS_GTE_WARMUP_DURATION = int(os.environ.get("LYRICS_GTE_WARMUP_DURATION", "300"))
@@ -1686,6 +1693,15 @@ DUPLICATE_DISTANCE_THRESHOLD_HYPERBOLIC = float(os.getenv("DUPLICATE_DISTANCE_TH
 # 0.12% of real neighbours (nothing at all on real text queries) and catches 75% of known
 # same-recording pairs. 0.02 would catch 90% but costs 0.67%, over the audio budget.
 DUPLICATE_DISTANCE_THRESHOLD_COSINE_CLAP = float(os.getenv("DUPLICATE_DISTANCE_THRESHOLD_COSINE_CLAP", "0.01"))
+# Search by Recording, Search by Song tab: two songs are the same song when the cosine
+# distance between their whole-song neural fingerprints (the mean of every half-second row)
+# is under this AND sliding a 20 s piece of one along the other confirms it (alignment score
+# 0.5, the by_track measure). Every kept song is compared, not a lookback: the fingerprint
+# ranking puts copies far apart. Measured on 20 real 100-song lists (101,000 pairs): 0.25
+# (cosine 0.75) drops every same title and author copy, 10 of 18 other versions (remix,
+# extended, instrumental) and no unrelated song; the two different-title drops were the same
+# piece under another title. 0.30 also drops one unrelated song. 0.0 disables it.
+DUPLICATE_DISTANCE_THRESHOLD_NEURAL_FINGERPRINT = float(os.getenv("DUPLICATE_DISTANCE_THRESHOLD_NEURAL_FINGERPRINT", "0.25"))
 # Max track-length difference (seconds) for two same-embedding tracks to count as the SAME
 # recording for catalogue identity. Tightened to 1s: two songs that merely sound alike but
 # differ in length by more than this are kept separate. Unknown duration = not the same.

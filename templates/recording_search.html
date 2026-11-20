@@ -224,6 +224,7 @@
             <input type="number" id="n-results" name="n_results" value="{{ n_results_default }}" min="{{ n_results_default|min_bound(1) }}" max="{{ n_results_default|max_bound(200) }}">
         </div>
 
+        <div class="song-player-options"></div>
         <button type="button" class="btn btn-primary btn-block" id="search-btn" disabled>Search</button>
     </div>
 </section>
@@ -301,6 +302,7 @@ document.addEventListener('DOMContentLoaded', function () {
     function resetResults() {
         resultCount.textContent = '';
         playlistCreator.classList.add('hidden');
+        AudioMusePlayer.hide(resultsList);
     }
 
     function showError(message) {
@@ -503,7 +505,8 @@ document.addEventListener('DOMContentLoaded', function () {
         });
         const data = await readJsonBody(response);
         if (!response.ok || data === null) throw new Error(apiErrorText(data, `Search failed (HTTP ${response.status})`));
-        return { data, seedId: selectedSong.item_id, summary: `${(data.results || []).length} songs for "${selectedSong.title || 'this song'}"` };
+        const title = selectedSong.title || 'this song';
+        return { data, seedId: selectedSong.item_id, summary: `${(data.results || []).length} songs for "${title}"` };
     }
 
     searchBtn.addEventListener('click', async () => {
@@ -515,7 +518,8 @@ document.addEventListener('DOMContentLoaded', function () {
         searchBtn.disabled = true;
         try {
             const { data, seedId, summary } = await (mode === 'recording' ? searchByClip(limit) : searchBySong(limit));
-            currentResults = data.results || [];
+            const seed = seedId ? { item_id: seedId, title: selectedSong.title || 'Unknown' } : null;
+            currentResults = await AudioMusePlayer.arrange(resultsList, data.results || [], { seed });
             currentSeedId = seedId;
             displayResults(currentResults, summary);
         } catch (error) {
@@ -533,6 +537,7 @@ document.addEventListener('DOMContentLoaded', function () {
         }
         resultCount.textContent = summary;
         resultsList.innerHTML = renderSongList(results, { metric: neuralBadge });
+        AudioMusePlayer.show(resultsList);
         playlistCreator.classList.remove('hidden');
     }
 
