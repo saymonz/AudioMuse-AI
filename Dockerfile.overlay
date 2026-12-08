@@ -1,6 +1,7 @@
 ARG BASE_IMAGE=ghcr.io/neptunehub/audiomuse-ai:latest
 FROM ${BASE_IMAGE}
 
-# Overlay custom modified files onto the official upstream image
-COPY plugin/ /app/plugin/
-COPY tasks/ /app/tasks/
+# Overlay only custom modified files onto the official upstream image
+COPY plugin/api.py plugin/manager.py /app/plugin/
+COPY tasks/_playlist_namer.py tasks/clustering.py tasks/clustering_helper.py /app/tasks/
+COPY tasks/mediaserver/__init__.py /app/tasks/mediaserver/
