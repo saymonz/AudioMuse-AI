@@ -34,6 +34,10 @@ RUN set -ux; \
             break; \
         fi; \
         n=$((n+1)); \
+        if [ "$n" -eq 5 ]; then \
+            echo 'APT setup failed after 5 attempts' >&2; \
+            exit 1; \
+        fi; \
         echo "apt-get attempt $n failed - retrying in $((n*n))s"; \
         sleep $((n*n)); \
     done; \
@@ -50,6 +54,7 @@ RUN set -eux; \
         "https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model/musicnn_prediction.onnx" \
         "https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model/neural_fingerprint.onnx" \
         "https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model/neural_fingerprint_pq.npz" \
+        "https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model/beat_this_small.onnx" \
     ); \
     for u in "${urls[@]}"; do \
         n=0; \
@@ -394,7 +399,7 @@ RUN set -ux; \
             libfftw3-double3=3.3.10-1ubuntu3 \
             libyaml-0-2=0.2.5-1build1 \
             libsamplerate0=0.2.2-4build1 \
-            libsndfile1=1.2.2-1ubuntu5.24.04.1 \
+            libsndfile1 \
             libopenblas0 \
             liblapack3=3.12.0-3build1.1 \
             libgomp1 \
@@ -411,6 +416,10 @@ RUN set -ux; \
             break; \
         fi; \
         n=$((n+1)); \
+        if [ "$n" -eq 5 ]; then \
+            echo 'APT setup failed after 5 attempts' >&2; \
+            exit 1; \
+        fi; \
         echo "apt-get attempt $n failed - retrying in $((n*n))s"; \
         sleep $((n*n)); \
     done; \
@@ -449,6 +458,10 @@ RUN set -ux; \
             break; \
         fi; \
         n=$((n+1)); \
+        if [ "$n" -eq 5 ]; then \
+            echo 'APT setup failed after 5 attempts' >&2; \
+            exit 1; \
+        fi; \
         echo "apt-get attempt $n failed - retrying in $((n*n))s"; \
         sleep $((n*n)); \
     done; \

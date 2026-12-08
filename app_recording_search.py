@@ -20,9 +20,16 @@ Main Features:
   duplicates left out), `/api/recording_search/smart_fade` (JSON: any list of song ids,
   returned in smart fade order with where to start and end each, or in the
   order sent with keep_order), `/api/recording_search/play/<id>` (the song's
-  audio from the media server, for the shared song player of every song list;
-  it answers with the neural fingerprint off too), `/api/recording_search/transition` (JSON: where the
-  page cuts and mixes two songs on the beat at their smart fade points) and
+  audio from the media server, for the shared song player of every song list:
+  FLAC, MP3 and AAC as they are, any other format converted to lossless FLAC
+  by tasks.flac_stream while it is sent; with start and seconds only that
+  piece, cut on the sample; each song downloaded once into app_play_cache;
+  it answers with the neural
+  fingerprint off too), `/api/recording_search/transition` (JSON:
+  everything a player executes to mix the current song into the next, moved
+  by tasks.smart_fade_voice toward audible cues with bounded trimming and softer vocal overlap;
+  a beat lock the voice check drops is planned again without one; optional
+  transitions switches kinds for one call) and
   `/api/recording_search/warmup`.
 * The upload is handed to the manager as a stream, never read into memory
   here; a Content-Length past RECORDING_SEARCH_MAX_UPLOAD_MB answers 413 before
@@ -39,15 +46,20 @@ Main Features:
   certificate, one browser warning) or say why the built-in HTTPS is off.
 """
 
-from flask import Blueprint, Response, render_template, request, jsonify
+from flask import Blueprint, Response, render_template, request, jsonify, copy_current_request_context
+import contextlib
+import json
 import logging
 import math
-import mimetypes
 import os
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from time import perf_counter
 
+import app_play_cache
 import app_server_context
+import config
 from error.error_dictionary import (
     ERR_CACHE_REFRESH_FAILED,
     ERR_INDEX_EMPTY,
@@ -58,10 +70,14 @@ from error.error_dictionary import (
     ERR_RECORDING_INDEX_UNAVAILABLE,
     ERR_RECORDING_REJECTED,
     ERR_SEARCH_FAILED,
+    ERR_TRACK_NOT_ANALYZABLE,
 )
 from error.responses import json_error, json_exception
+from tasks import flac_stream
 
 logger = logging.getLogger(__name__)
+
+PIECE_MAX_SECONDS = 600
 
 recording_search_bp = Blueprint('recording_search_bp', __name__, template_folder='../templates')
 
@@ -447,30 +463,135 @@ def recording_search_play_api(item_id):
         schema:
           type: string
         description: The song, as an id of the selected server.
+      - in: query
+        name: start
+        required: false
+        schema:
+          type: number
+        description: >-
+          Optional, with seconds: send only the piece of the song from this
+          second (0 or more).
+      - in: query
+        name: seconds
+        required: false
+        schema:
+          type: number
+        description: Optional, with start - the length of the piece, in seconds (more than 0, at most 600).
     responses:
       200:
-        description: The audio file as the media server delivers it.
+        description: >-
+          Without start and seconds, the whole song, sent while the media server
+          still delivers it (chunked, no Content-Length): FLAC, MP3 and AAC as
+          they are, any other format (WAV, AIFF, ALAC, WavPack, WMA, Ogg, ...)
+          as lossless FLAC (audio/flac, 16-bit or 24-bit at the song's own
+          rate), converted while it is sent; a file the server cannot convert
+          as it is. With start and seconds, that piece cut on the sample at
+          the song's own rate and channels - audio/flac (16 or 24-bit) for
+          integer audio, audio/wav (32-bit float) for float audio such as MP3 -
+          with X-Song-Seconds, the whole song's length, when it is known. Each
+          song is downloaded once and kept a while for the next requests.
+      400:
+        description: start or seconds is not a number in range, or only one of them is given.
       404:
         description: The id is not a song of the library.
+      422:
+        description: The server could not read the song to cut the piece.
       502:
         description: The media server did not deliver the song.
     """
     # The player of every song list uses this route; it needs no fingerprint,
     # so it answers whether or not NEURAL_FINGERPRINT_ENABLED is on.
-    folder = tempfile.mkdtemp(prefix='audiomuse_play_')
-    path, failure = _fetch_song(item_id, folder)
+    failure = _library_failure(item_id)
     if failure is not None:
-        shutil.rmtree(folder, ignore_errors=True)
         return failure
-    return Response(
-        _stream_then_remove(path, folder),
-        mimetype=mimetypes.guess_type(path)[0] or 'application/octet-stream',
-        headers={'Content-Length': str(os.path.getsize(path))},
-    )
+    asked = (request.args.get('start'), request.args.get('seconds'))
+    piece = None
+    if asked != (None, None):
+        try:
+            piece = (float(asked[0]), float(asked[1]))
+        except (TypeError, ValueError):
+            piece = (float('nan'), float('nan'))
+        if not (math.isfinite(piece[0]) and math.isfinite(piece[1]) and piece[0] >= 0 and 0 < piece[1] <= PIECE_MAX_SECONDS):
+            return json_error(ERR_INVALID_REQUEST, f'Give start (0 or more) and seconds (more than 0, at most {PIECE_MAX_SECONDS}) together, or neither.')
+    entry = _acquire_song(item_id)
+    download = entry.download
+    head = download.head(flac_stream.SNIFF_BYTES)
+    if len(head) >= flac_stream.SNIFF_BYTES:
+        head = download.head(flac_stream.needed_bytes(head))
+    if not head:
+        app_play_cache.release(entry)
+        return json_error(ERR_MEDIASERVER_UNREACHABLE, 'The media server did not deliver this song.', http_status=502)
+    if piece is not None:
+        return _piece_response(entry, item_id, head, *piece)
+    kind = flac_stream.kind(head)
+    flac = None
+    try:
+        if kind == flac_stream.KIND_CONVERT:
+            flac = flac_stream.flac_chunks(download.chunks(), _log_path(entry), item_id)
+        elif kind == flac_stream.KIND_MP4:
+            download.done.wait()
+            if download.file():
+                flac = flac_stream.flac_chunks(download.file(), _log_path(entry), item_id)
+    except Exception:
+        logger.exception('Could not start the FLAC conversion for %s; sending the file as it is', item_id)
+        flac = None
+    if flac is not None:
+        return Response(_send_then_release(flac, entry), mimetype='audio/flac')
+    return Response(_send_then_release(download.chunks(), entry), mimetype=flac_stream.mimetype(head))
+
+
+def _acquire_song(item_id):
+    try:
+        server_id = app_server_context.resolve_request_server_id()
+    except ValueError:
+        server_id = None
+    with app_server_context.use_request_server():
+        return app_play_cache.acquire((server_id, item_id), item_id)
+
+
+def _log_path(entry):
+    handle, path = tempfile.mkstemp(dir=entry.folder, suffix='.log')
+    os.close(handle)
+    return path
+
+
+def _piece_response(entry, item_id, head, start, seconds):
+    download = entry.download
+    log_path = _log_path(entry)
+    try:
+        if download.done.is_set() or flac_stream.kind(head) == flac_stream.KIND_MP4:
+            download.done.wait()
+            source = download.file()
+        else:
+            source = download.chunks()
+        cut = flac_stream.cut_piece(source, start, seconds, log_path, item_id) if source else None
+    except Exception:
+        logger.exception('Could not cut a piece of %s', item_id)
+        cut = None
+    finally:
+        app_play_cache.release(entry)
+        with contextlib.suppress(OSError):
+            os.remove(log_path)
+    if cut is None:
+        return json_error(ERR_TRACK_NOT_ANALYZABLE, 'The server could not read this song.', http_status=422)
+    header, body = cut
+    headers = {'X-Song-Seconds': f"{header['seconds']:.6f}"} if header.get('seconds') else {}
+    return Response(body, mimetype='audio/wav' if header['format'] == 'wav' else 'audio/flac', headers=headers)
+
+
+def _library_failure(item_id):
+    from tasks.commons import fetch_track_metadata_map
+
+    try:
+        canonical_id = app_server_context.resolve_input_item_id(item_id)
+    except ValueError as exc:
+        return json_exception(exc, ERR_INVALID_REQUEST)
+    if not fetch_track_metadata_map([canonical_id]):
+        return json_error(ERR_NOT_FOUND, 'This song is not in the library.')
+    return None
 
 
 def _fetch_song(item_id, folder):
-    from tasks import mediaserver
     from tasks.commons import fetch_track_metadata_map
 
     try:
@@ -479,12 +600,20 @@ def _fetch_song(item_id, folder):
         return None, json_exception(exc, ERR_INVALID_REQUEST)
     if not fetch_track_metadata_map([canonical_id]):
         return None, json_error(ERR_NOT_FOUND, 'This song is not in the library.')
+    entry = None
     try:
-        with app_server_context.use_request_server():
-            path = mediaserver.download_track(folder, {'Id': item_id, 'id': item_id})
+        entry = _acquire_song(item_id)
+        entry.download.done.wait()
+        source = None if entry.failed() else entry.download.file()
+        path = os.path.join(folder, os.path.basename(source)) if source else None
+        if path:
+            shutil.copyfile(source, path)
     except Exception:
         logger.exception('Playback download failed for %s', item_id)
         path = None
+    finally:
+        if entry is not None:
+            app_play_cache.release(entry)
     if not path:
         return None, json_error(ERR_MEDIASERVER_UNREACHABLE, 'The media server did not deliver this song.', http_status=502)
     return path, None
@@ -493,72 +622,225 @@ def _fetch_song(item_id, folder):
 @recording_search_bp.route('/api/recording_search/transition', methods=['GET'])
 def recording_search_transition_api():
     """
-    Plan a beat-matched transition between two songs.
+    Everything a player executes to mix the current song into the next.
     ---
     tags:
       - Recording Search
-    summary: Say where the page cuts and mixes the end of one song into the next on the beat, at the smart fade points.
+    summary: The smart fade transition from the current song into the next, as numbers a player schedules.
     parameters:
       - in: query
         name: from_id
         required: true
         schema:
           type: string
-        description: The song that ends, as an id of the selected server.
+        description: The song playing now (the answer's from), as an id of the selected server.
       - in: query
         name: to_id
         required: true
         schema:
           type: string
-        description: The song that starts.
+        description: The song that comes next (the answer's to).
       - in: query
         name: out
         required: true
         schema:
           type: number
-        description: The smart fade end of the first song, in seconds.
+        description: Where the current song should end, in seconds (its fade_out_seconds from the smart fade order).
       - in: query
         name: in
         required: true
         schema:
           type: number
-        description: The smart fade start of the next song, in seconds.
+        description: Where the next song should start, in seconds (its fade_in_seconds from the smart fade order).
+      - in: query
+        name: transitions
+        required: false
+        schema:
+          type: string
+        description: |
+          Optional, for a test such as the setup wizard's: the transitions
+          switched on for this request only, as a comma list of the type
+          names below (crossfade is always on; empty = only the crossfade).
+          Left out, the switches saved in the setup wizard apply.
     responses:
       200:
         description: |
-          The plan, in seconds of each song; no audio. The first song plays
-          until mix_at and fades out over mix_seconds; the next song's
-          stretch of in_at to resume_at plays over those mix_seconds (sped up
-          by stretch, pitch kept, so its beats land on the first song's) and
-          fades in; then the next song plays on alone from resume_at.
-          tempo_from and tempo_to are the measured tempos.
+          Everything to play, in the order a player uses it. Every list holds
+          the curve measured for these two songs, one value per point, step
+          seconds apart from start; points are close enough that joining them
+          with straight lines (Web Audio setValueCurveAtTime) plays the curve.
+          type: beat_mix (the beats lock: the tempo glides and the bass lines
+          swap), beat_rise (the same, and the next song is louder: it comes in
+          from the treble down), percussion_mix (two drum-led parts whose beats
+          line up: one kick at a time); without a beat lock, all at native
+          speed: eq_blend (one part has no drums: equal-power faders, one
+          bass swap, the mids and highs handed over), filter_rise (the next
+          song louder: it comes in through an opening high-pass), vocal_handoff
+          (two voices overlap:
+          the mids pass from one singer to the other) or crossfade (the
+          default: equal-power faders).
+          start: the second of the current song where the transition starts.
+          duration: how many seconds the player schedules for the transition.
+          middle: seconds after start where the next song takes over.
+          step: seconds between two points of every list below.
+          filters: high_hz (corner of the high shelf that high_db drives),
+          mid_hz and mid_q (centre and width of the peaking filter that mid_db
+          drives), bass_hz (corner of the low shelf that bass_db drives).
+          from (the from_id song) and to (the to_id song):
+          gain: the number to multiply the whole song by, from its first second
+          to its last (not only in the transition), so every song plays equally
+          loud (-14 LUFS): 1 = as decoded, 0.5 = half (-6 dB). A quiet song is
+          raised only until its loudest peak reaches -1 dBFS; a song gets the
+          same gain as from and as to.
+          speed: the playback rate at each point (1 = normal, 1.02 = 2%
+          faster; Web Audio playbackRate). Play the song's own audio at it:
+          the pitch moves with the tempo like a DJ deck without key lock, no
+          time-stretch. 1 all along in a crossfade. from plays from start, to
+          from its own start.
+          volume: the fader, the number to multiply the song by at each point,
+          on top of gain: 0 = silent, 1 = full; from goes from 1 to 0, to from 0
+          to 1. A beat mix normally fades the ends while three filters hand
+          the song over; competing vocals use sustained crossfade faders
+          with a gentle additional outgoing taper later in the mix.
+          high_db, mid_db and bass_db: how much to turn down the highs (high
+          shelf), the mids (peaking filter) and the bass (low shelf) at each
+          point, in dB: 0 = unchanged, -40 = almost gone. A crossfade may also
+          use gentle EQ when voices compete.
+          to also has start (the second of the to_id song where it comes in),
+          highpass_hz (beat_rise and filter_rise: the corner of a high-pass
+          used instead of its low shelf, removing what is below it; else null)
+          and continue_from (the second where it plays on alone once the
+          transition ends).
+          info, not needed to play: tempo_from and tempo_to (BPM, null
+          without a steady beat), confidence (high, medium or low),
+          loudness_from and loudness_to (LUFS, whole songs), vocal_overlap
+          (a conservative estimate of competing vocals near the middle,
+          retained during ending recovery to preserve the vocal taper), and
+          end_margin_seconds (audible outgoing tail), recovered_seconds
+          (source audio retained by the final local cue adjustment, up to
+          SMART_FADE_RECOVER_SECONDS in total; default 4). This adjustment
+          preserves transition duration and only moves the ending later or
+          the opening earlier when energy and vocal checks allow it.
+          ending_recovered_seconds: additional ending audio retained toward
+          the requested out cue (up to SMART_FADE_END_RECOVER_SECONDS;
+          default 4). The incoming cue, fade duration and vocal taper stay
+          intact. A long preferred ending margin can yield this many seconds
+          after energy and later vocal checks, leaving at least two audible
+          seconds or the configured margin when it is smaller.
         content:
           application/json:
             schema:
               type: object
               properties:
-                mix_at:
+                type:
+                  type: string
+                  enum: [beat_mix, beat_rise, percussion_mix, eq_blend, filter_rise, vocal_handoff, crossfade]
+                start:
                   type: number
-                mix_seconds:
+                duration:
                   type: number
-                in_at:
+                middle:
                   type: number
-                resume_at:
+                step:
                   type: number
-                stretch:
-                  type: number
-                tempo_from:
-                  type: number
-                tempo_to:
-                  type: number
+                filters:
+                  type: object
+                  properties:
+                    high_hz:
+                      type: number
+                    mid_hz:
+                      type: number
+                    mid_q:
+                      type: number
+                    bass_hz:
+                      type: number
+                from:
+                  type: object
+                  properties:
+                    gain:
+                      type: number
+                    speed:
+                      type: array
+                      items:
+                        type: number
+                    volume:
+                      type: array
+                      items:
+                        type: number
+                    high_db:
+                      type: array
+                      items:
+                        type: number
+                    mid_db:
+                      type: array
+                      items:
+                        type: number
+                    bass_db:
+                      type: array
+                      items:
+                        type: number
+                to:
+                  type: object
+                  properties:
+                    gain:
+                      type: number
+                    start:
+                      type: number
+                    speed:
+                      type: array
+                      items:
+                        type: number
+                    volume:
+                      type: array
+                      items:
+                        type: number
+                    high_db:
+                      type: array
+                      items:
+                        type: number
+                    mid_db:
+                      type: array
+                      items:
+                        type: number
+                    bass_db:
+                      type: array
+                      items:
+                        type: number
+                    highpass_hz:
+                      type: array
+                      nullable: true
+                      items:
+                        type: number
+                    continue_from:
+                      type: number
+                info:
+                  type: object
+                  properties:
+                    tempo_from:
+                      type: number
+                      nullable: true
+                    tempo_to:
+                      type: number
+                      nullable: true
+                    confidence:
+                      type: string
+                      enum: [high, medium, low]
+                    loudness_from:
+                      type: number
+                    loudness_to:
+                      type: number
       400:
-        description: Bad parameters, or the songs have no steady beat to match.
+        description: Bad parameters, or no room even for a crossfade at these points.
       404:
         description: An id is not a song of the library.
       502:
         description: The media server did not deliver a song.
     """
-    from tasks.smart_fade_mix import plan_transition
+    started = perf_counter()
+    from tasks.smart_fade_analysis import available, backfill, stored
+    from tasks.smart_fade_levels import TYPES, crossfade_plan, prepare_song, transition
+    from tasks.smart_fade_mix import plan_transition, release, switched_on
+    from tasks.smart_fade_voice import clear_voice
 
     if disabled := _disabled_response():
         return disabled
@@ -571,35 +853,122 @@ def recording_search_transition_api():
         out_seconds = in_seconds = float('nan')
     if not (from_id and to_id and math.isfinite(out_seconds) and math.isfinite(in_seconds)) or min(out_seconds, in_seconds) < 0:
         return json_error(ERR_INVALID_REQUEST, 'Give from_id, to_id, out and in (seconds).')
+    switches = contextlib.nullcontext()
+    if (chosen := request.args.get('transitions')) is not None:
+        styles = {name: style for style, name in TYPES.items()}
+        names = {name.strip() for name in chosen.split(',') if name.strip()}
+        if not names <= styles.keys():
+            return json_error(ERR_INVALID_REQUEST, f'transitions is a comma list of: {", ".join(styles)}.')
+        switches = switched_on({styles[name] for name in names})
+    canonical = app_server_context.resolve_input_item_ids([from_id, to_id]) if config.SMART_FADE_ADVANCED else {}
     folder = tempfile.mkdtemp(prefix='audiomuse_mix_')
+    marked = perf_counter()
+    timings = {'setup': (marked - started) * 1000.0}
     try:
         paths = []
-        for item_id in (from_id, to_id):
-            path, failure = _fetch_song(item_id, folder)
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-fetch') as pool:
+            downloads = {}
+            for index, item_id in enumerate(dict.fromkeys((from_id, to_id))):
+                destination = os.path.join(folder, str(index))
+                os.mkdir(destination)
+                downloads[item_id] = pool.submit(copy_current_request_context(_fetch_song), item_id, destination)
+            downloaded = [downloads[item_id].result() for item_id in (from_id, to_id)]
+        for path, failure in downloaded:
             if failure is not None:
                 return failure
             paths.append(path)
+        fetched = perf_counter()
+        timings['fetch'] = (fetched - marked) * 1000.0
         try:
-            plan = plan_transition(paths[0], out_seconds, paths[1], in_seconds)
+            ids = [canonical.get(item_id, item_id) for item_id in (from_id, to_id)]
+            profiles = stored(ids)
+            missing = {item_id: path for item_id, path in zip(ids, paths) if item_id not in profiles}
+            if missing and available():
+                profiles.update(backfill(missing))
+                timings['backfill'] = (perf_counter() - fetched) * 1000.0
+                fetched = perf_counter()
+            analysis = tuple(profiles.get(item_id) for item_id in ids)
+            covered = (all(analysis) and out_seconds <= analysis[0]['seconds'] + 0.1
+                       and in_seconds < analysis[1]['seconds'])
+            options = {'analysis': analysis} if covered else {}
+            assess = {'assess': True} if covered and config.SMART_FADE_DJUSTIFY else {}
+            with switches, ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-levels') as pool:
+                measured = [pool.submit(prepare_song, path) for path in paths]
+                try:
+                    plan = plan_transition(paths[0], out_seconds, paths[1], in_seconds, **options)
+                except ValueError as err:
+                    plan = crossfade_plan(paths[0], out_seconds, paths[1], in_seconds, getattr(err, 'fade_seconds', None))
+                    plan['beat_rejection'] = 'no_beat_grid'
+                plan['requested_end'] = out_seconds
+                planned = perf_counter()
+                timings['plan'] = (planned - fetched) * 1000.0
+                locked = plan.get('style', 'fade') != 'fade'
+                plan = clear_voice(paths[0], paths[1], plan, **assess)
+                if locked and plan.get('style') == 'fade':
+                    plan = _planned_without_lock(paths, out_seconds, in_seconds, plan, assess=bool(assess), **options)
+                voiced = perf_counter()
+                timings['voice'] = (voiced - planned) * 1000.0
+                prepared = [future.result() for future in measured]
+                measured_at = perf_counter()
+                timings['level_wait'] = (measured_at - voiced) * 1000.0
+                if assess:
+                    from tasks.smart_fade_planner import choose_transition
+
+                    answer = choose_transition(paths, plan, prepared, analysis)
+                else:
+                    answer = transition(paths[0], paths[1], plan, prepared=prepared)
+                timings['mix'] = (perf_counter() - measured_at) * 1000.0
         except ValueError:
-            return json_error(ERR_INVALID_REQUEST, 'These two songs have no steady beat to match at the fade points.')
+            return json_error(ERR_INVALID_REQUEST, 'These two songs have no audible room for a crossfade at these points.')
         except Exception as exc:
             logger.exception('Smart fade transition failed')
             return json_exception(exc, ERR_SEARCH_FAILED, 'The transition could not be made. Check the container logs.')
     finally:
+        release(paths)
         shutil.rmtree(folder, ignore_errors=True)
-    return jsonify(plan)
+    response = Response(json.dumps(_without_internal_info(answer)), mimetype='application/json')
+    timings['total'] = (perf_counter() - started) * 1000.0
+    response.headers['Server-Timing'] = ', '.join(f'{name};dur={value:.2f}' for name, value in timings.items())
+    return response
 
 
-def _stream_then_remove(path, folder):
-    # send_file's direct passthrough skips call_on_close, so the copy is
-    # removed here, when the server closes the stream (sent or abandoned).
+_INTERNAL_INFO_KEYS = ('beat_source', 'mix_quality', 'planner')
+
+
+def _without_internal_info(answer):
+    info = answer.get('info')
+    if not isinstance(info, dict):
+        return answer
+    internal = {key: info.pop(key) for key in _INTERNAL_INFO_KEYS if key in info}
+    if internal:
+        logger.info('Smart fade transition diagnostics: %s', json.dumps(internal, separators=(',', ':')))
+    return answer
+
+
+def _planned_without_lock(paths, out_seconds, in_seconds, lost, *, assess=False, **options):
+    from tasks.smart_fade_mix import plan_transition
+    from tasks.smart_fade_voice import clear_voice
+
+    logger.info('Smart fade: the voice check dropped the beat lock, planning the pair again without one')
     try:
-        with open(path, 'rb') as handle:
-            while chunk := handle.read(1024 * 1024):
-                yield chunk
+        plan = plan_transition(paths[0], out_seconds, paths[1], in_seconds, lock=False, **options)
+        plan['requested_end'] = out_seconds
+        voice_options = {'assess': True} if assess else {}
+        return dict(clear_voice(paths[0], paths[1], plan, **voice_options),
+                    beat_rejection=lost.get('beat_rejection', 'audible_cue'))
+    except ValueError:
+        logger.warning('Smart fade: the pair has no plan without a lock, keeping the crossfade at the beat cues')
+        return lost
+
+
+def _send_then_release(chunks, entry):
+    # send_file's direct passthrough skips call_on_close, so the song is
+    # released here, when the server closes the stream (sent or abandoned).
+    try:
+        yield from chunks
     finally:
-        shutil.rmtree(folder, ignore_errors=True)
+        chunks.close()
+        app_play_cache.release(entry)
 
 
 @recording_search_bp.route('/api/recording_search/warmup', methods=['POST'])
